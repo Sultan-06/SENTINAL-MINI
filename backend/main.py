@@ -1,6 +1,8 @@
+import base64
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from io import BytesIO
 import ipaddress
 import json
 from pathlib import Path
@@ -12,14 +14,20 @@ from typing import Literal
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-from fastapi import FastAPI, HTTPException
+import cv2
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+import numpy as np
+from PIL import ExifTags, Image, ImageOps
 from pydantic import BaseModel, Field, field_validator
-from transformers import pipeline
+import torch
+from transformers import AutoImageProcessor, AutoModelForImageClassification, pipeline
 
 BASE_DIR = Path(__file__).resolve().parent
 LOCAL_MODEL_DIR = BASE_DIR / "smishing_model"
 URLBERT_MODEL_ID = "CrabInHoney/urlbert-tiny-v4-phishing-classifier"
+IMAGE_MODEL_ID = "bendavidsteel/openfake-swinv2-base"
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
 LIVE_CHECK_TIMEOUT_SECONDS = 2.0
 OPENPHISH_FEED_URL = "https://raw.githubusercontent.com/openphish/public_feed/refs/heads/main/feed.txt"
 OPENPHISH_TIMEOUT_SECONDS = 3.0
@@ -328,6 +336,250 @@ class DetectUrlResponse(BaseModel):
     analyzed_url: str
     checks: UrlChecksResult
     reasons: list[str]
+
+
+class ExifSummary(BaseModel):
+    has_exif: bool
+    camera: str | None
+    software: str | None
+    ai_signature_found: str | None
+
+
+class DetectImageResponse(BaseModel):
+    verdict: Literal["AI-GENERATED / DEEPFAKE", "PARTIALLY AI-EDITED", "SUSPICIOUS", "AUTHENTIC"]
+    risk_level: Literal["HIGH", "MEDIUM", "LOW"]
+    confidence: float
+    class_scores: dict[str, float]
+    region_scores: dict[str, float] | None = None
+    exif_summary: ExifSummary
+    ela_score: float
+    ela_heatmap_base64: str
+    reasons: list[str]
+
+
+AI_GENERATOR_SIGNATURE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"stable\s*diffusion", re.IGNORECASE), "Stable Diffusion"),
+    (re.compile(r"midjourney", re.IGNORECASE), "Midjourney"),
+    (re.compile(r"dall[\s\-·]*e", re.IGNORECASE), "DALL-E"),
+    (re.compile(r"adobe\s*firefly|\bfirefly\b", re.IGNORECASE), "Adobe Firefly"),
+    (re.compile(r"comfyui", re.IGNORECASE), "ComfyUI"),
+    (re.compile(r"automatic1111|a1111", re.IGNORECASE), "Automatic1111"),
+    (re.compile(r"\bflux(?:\.\d|\s*(?:dev|pro|schnell|model))?\b", re.IGNORECASE), "Flux"),
+]
+
+PARTIAL_AI_RAW_MARKERS: list[tuple[bytes, str]] = [
+    (b"compositewithtrainedalgorithmicmedia", "compositeWithTrainedAlgorithmicMedia"),
+    (b"generative fill", "Generative Fill"),
+    (b"magic editor", "Magic Editor"),
+    (b"galaxy ai", "Galaxy AI"),
+    (b"ai_edited", "ai_edited"),
+]
+
+FULL_AI_RAW_LONG_MARKERS: list[tuple[re.Pattern[bytes], str]] = [
+    (re.compile(rb"(?<!compositewith)trainedalgorithmicmedia"), "trainedAlgorithmicMedia"),
+    (re.compile(rb"made with google ai"), "Made with Google AI"),
+    (re.compile(rb"adobe firefly"), "Adobe Firefly"),
+    (re.compile(rb"midjourney"), "Midjourney"),
+    (re.compile(rb"stable diffusion"), "Stable Diffusion"),
+    (re.compile(rb"dall-e"), "DALL-E"),
+    (re.compile(rb"comfyui"), "ComfyUI"),
+]
+
+FULL_AI_RAW_SHORT_ASCII_MARKERS: list[tuple[re.Pattern[bytes], str]] = [
+    (re.compile(rb"(?<![a-z0-9])c2pa(?![a-z0-9])"), "c2pa"),
+    (re.compile(rb"(?<![a-z0-9])flux(?![a-z0-9])"), "Flux"),
+]
+
+EDITOR_SOFTWARE_PATTERN = re.compile(r"(photoshop|gimp|canva)", re.IGNORECASE)
+MIN_PATCH_SCAN_DIM = 320
+PATCH_CROP_RATIO = 0.55
+
+
+def _load_image_classifier():
+    image_processor = AutoImageProcessor.from_pretrained(IMAGE_MODEL_ID)
+    image_model = AutoModelForImageClassification.from_pretrained(IMAGE_MODEL_ID).eval()
+    image_model.to("cpu")
+    return image_processor, image_model
+
+
+def _inspect_image_metadata(pil_image: Image.Image) -> tuple[ExifSummary, bool, str | None, str | None]:
+    """Inspect JPEG EXIF tags and PNG text chunks for camera provenance and AI/editor signatures."""
+    raw_exif_entries: dict[str, str] = {}
+    exif_obj = pil_image.getexif()
+    if exif_obj:
+        for tag_id, val in exif_obj.items():
+            tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
+            raw_exif_entries[str(tag_name)] = str(val).strip()
+        try:
+            exif_ifd_tag = getattr(ExifTags.IFD, "Exif", 0x8769)
+            sub_ifd = exif_obj.get_ifd(exif_ifd_tag)
+            for tag_id, val in sub_ifd.items():
+                tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
+                raw_exif_entries[str(tag_name)] = str(val).strip()
+        except Exception:
+            pass
+
+    png_text_entries: dict[str, str] = {}
+    for key, val in (pil_image.info or {}).items():
+        if key.lower() in {"icc_profile", "exif", "photoshop"}:
+            continue
+        if isinstance(val, (str, bytes)):
+            decoded = val.decode("utf-8", errors="ignore") if isinstance(val, bytes) else val
+            decoded = decoded.strip()
+            if decoded:
+                png_text_entries[str(key)] = decoded
+
+    make = raw_exif_entries.get("Make", "").strip()
+    model_name = raw_exif_entries.get("Model", "").strip()
+    datetime_original = raw_exif_entries.get("DateTimeOriginal", "").strip() or None
+    software = (
+        raw_exif_entries.get("Software")
+        or png_text_entries.get("Software")
+        or png_text_entries.get("software")
+        or ""
+    ).strip() or None
+
+    camera: str | None = None
+    if make and model_name:
+        camera = model_name if model_name.lower().startswith(make.lower()) else f"{make} {model_name}"
+    elif model_name or make:
+        camera = model_name or make
+
+    # Search all metadata values for AI generator signatures and PNG generation chunks.
+    ai_signature_found: str | None = None
+    metadata_blobs = list(raw_exif_entries.values()) + list(png_text_entries.values())
+    for blob in metadata_blobs:
+        for pattern, label in AI_GENERATOR_SIGNATURE_PATTERNS:
+            if pattern.search(blob):
+                ai_signature_found = label
+                break
+        if ai_signature_found:
+            break
+
+    if ai_signature_found is None:
+        for info_key, info_val in png_text_entries.items():
+            key_lower = info_key.lower()
+            if key_lower == "parameters" and info_val:
+                ai_signature_found = "parameters (AI generation metadata)"
+                break
+            if key_lower == "prompt" and "class_type" in info_val.lower():
+                ai_signature_found = "ComfyUI (prompt)"
+                break
+
+    editor_match: str | None = None
+    for text_val in ([software] if software else []) + metadata_blobs:
+        match = EDITOR_SOFTWARE_PATTERN.search(text_val)
+        if match:
+            editor_match = match.group(1)
+            break
+
+    has_exif = bool(raw_exif_entries or camera or software or datetime_original or ai_signature_found or editor_match)
+    has_hardware_camera = bool(make and model_name)
+
+    return (
+        ExifSummary(
+            has_exif=has_exif,
+            camera=camera,
+            software=software,
+            ai_signature_found=ai_signature_found,
+        ),
+        has_hardware_camera,
+        datetime_original,
+        editor_match,
+    )
+
+
+def _scan_raw_provenance_markers(raw_bytes: bytes) -> tuple[str | None, str | None]:
+    """Scan raw image bytes for XMP/C2PA/IPTC partial-edit and full-AI provenance markers."""
+    lowered = raw_bytes.lower()
+
+    partial_tag: str | None = None
+    for marker_bytes, label in PARTIAL_AI_RAW_MARKERS:
+        if marker_bytes in lowered:
+            partial_tag = label
+            break
+
+    full_tag: str | None = None
+    for pattern, label in FULL_AI_RAW_LONG_MARKERS:
+        if pattern.search(lowered):
+            full_tag = label
+            break
+
+    if full_tag is None:
+        ascii_runs = b" ".join(re.findall(rb"[\x20-\x7e]{6,}", lowered))
+        if ascii_runs:
+            for pattern, label in FULL_AI_RAW_SHORT_ASCII_MARKERS:
+                if pattern.search(ascii_runs):
+                    full_tag = label
+                    break
+
+    return partial_tag, full_tag
+
+
+def _build_region_crops(image: Image.Image) -> list[tuple[str, Image.Image]]:
+    """Build 5 overlapping ~55% crops: Top-Left, Top-Right, Bottom-Left, Bottom-Right, Center."""
+    width, height = image.size
+    crop_w = max(1, int(round(width * PATCH_CROP_RATIO)))
+    crop_h = max(1, int(round(height * PATCH_CROP_RATIO)))
+    center_x = (width - crop_w) // 2
+    center_y = (height - crop_h) // 2
+
+    boxes: list[tuple[str, tuple[int, int, int, int]]] = [
+        ("Top-Left", (0, 0, crop_w, crop_h)),
+        ("Top-Right", (width - crop_w, 0, width, crop_h)),
+        ("Bottom-Left", (0, height - crop_h, crop_w, height)),
+        ("Bottom-Right", (width - crop_w, height - crop_h, width, height)),
+        ("Center", (center_x, center_y, center_x + crop_w, center_y + crop_h)),
+    ]
+    return [(name, image.crop(box)) for name, box in boxes]
+
+
+def _compute_ela_analysis(rgb_image: Image.Image) -> tuple[float, str]:
+    """Perform JPEG Q90 Error Level Analysis (ELA) and return (ela_score, base64_png_heatmap)."""
+    jpeg_buffer = BytesIO()
+    rgb_image.save(jpeg_buffer, format="JPEG", quality=90)
+    jpeg_buffer.seek(0)
+    recompressed = Image.open(jpeg_buffer).convert("RGB")
+
+    orig_np = np.asarray(rgb_image, dtype=np.int16)
+    recomp_np = np.asarray(recompressed, dtype=np.int16)
+    diff_np = np.abs(orig_np - recomp_np).astype(np.float32)
+
+    pixel_err = np.mean(diff_np, axis=2)
+    mean_err = float(np.mean(pixel_err))
+    p95_err = float(np.percentile(pixel_err, 95))
+
+    if p95_err < 1.5:
+        raw_ela = 0.0
+    else:
+        disparity = max(0.0, p95_err - mean_err)
+        ratio = p95_err / (mean_err + 0.1)
+        raw_ela = (max(0.0, ratio - 2.3) * 32.0) + (max(0.0, disparity - 2.5) * 2.5)
+
+    ela_score = round(min(max(raw_ela, 0.0), 100.0), 2)
+
+    # Scale pixel differences for clear visual inspection and cap visualization dimensions.
+    gray_max = np.max(diff_np, axis=2)
+    max_diff = float(np.max(gray_max))
+    scale = min(255.0 / max(max_diff, 1.0), 25.0)
+    scaled_gray = np.clip(gray_max * scale, 0, 255).astype(np.uint8)
+
+    height, width = scaled_gray.shape
+    max_dim = max(height, width)
+    if max_dim > 1024:
+        resize_ratio = 1024.0 / max_dim
+        scaled_gray = cv2.resize(
+            scaled_gray,
+            (max(1, int(width * resize_ratio)), max(1, int(height * resize_ratio))),
+            interpolation=cv2.INTER_AREA,
+        )
+
+    heatmap_bgr = cv2.applyColorMap(scaled_gray, cv2.COLORMAP_INFERNO)
+    ok, encoded_png = cv2.imencode(".png", heatmap_bgr)
+    if not ok:
+        raise RuntimeError("Failed to encode ELA heatmap PNG.")
+    ela_heatmap_base64 = base64.b64encode(encoded_png.tobytes()).decode("ascii")
+    return ela_score, ela_heatmap_base64
 
 
 def _resolve_model_path() -> str:
@@ -1011,11 +1263,22 @@ async def lifespan(application: FastAPI):
         daemon=True,
     )
     phish_db_thread.start()
+    try:
+        img_processor, img_model = _load_image_classifier()
+        application.state.image_processor = img_processor
+        application.state.image_model = img_model
+        application.state.image_model_error = None
+    except Exception as exc:
+        application.state.image_processor = None
+        application.state.image_model = None
+        application.state.image_model_error = str(exc)
     yield
     application.state.classifier = None
     application.state.url_classifier = None
     application.state.openphish_entries = set()
     application.state.phishing_db_domains = set()
+    application.state.image_processor = None
+    application.state.image_model = None
 
 
 app = FastAPI(title="Sentinel-AI Backend", lifespan=lifespan)
@@ -1293,5 +1556,198 @@ def detect_url(payload: DetectUrlRequest):
             is_free_hosting_subdomain=lexical["is_free_hosting_subdomain"],
             url_length=lexical["url_length"],
         ),
+        reasons=reasons,
+    )
+
+
+@app.post("/api/detect-image", response_model=DetectImageResponse)
+async def detect_image(file: UploadFile = File(...)):
+    raw_bytes = await file.read(MAX_IMAGE_BYTES + 1)
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
+    if len(raw_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image file exceeds the 10 MB size limit.")
+
+    partial_raw_tag, full_raw_tag = _scan_raw_provenance_markers(raw_bytes)
+
+    try:
+        opened_img = Image.open(BytesIO(raw_bytes))
+        img_format = (opened_img.format or "").upper()
+        if img_format not in {"JPEG", "PNG", "WEBP"}:
+            raise HTTPException(status_code=400, detail="Only JPG, PNG, and WEBP images are supported.")
+        exif_summary, has_hardware_camera, datetime_original, editor_match = _inspect_image_metadata(opened_img)
+        opened_img.load()
+        image = ImageOps.exif_transpose(opened_img).convert("RGB")
+    except HTTPException:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise HTTPException(status_code=400, detail="Image dimensions are too large to process safely.") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid or corrupted image file: {exc}") from exc
+
+    detected_full_tag = exif_summary.ai_signature_found or (None if partial_raw_tag else full_raw_tag)
+    if partial_raw_tag and not exif_summary.ai_signature_found:
+        exif_summary = ExifSummary(
+            has_exif=True,
+            camera=exif_summary.camera,
+            software=exif_summary.software,
+            ai_signature_found=partial_raw_tag,
+        )
+    elif detected_full_tag and not exif_summary.ai_signature_found:
+        exif_summary = ExifSummary(
+            has_exif=True,
+            camera=exif_summary.camera,
+            software=exif_summary.software,
+            ai_signature_found=detected_full_tag,
+        )
+
+    image_processor = getattr(app.state, "image_processor", None)
+    image_model = getattr(app.state, "image_model", None)
+    if image_processor is None or image_model is None:
+        try:
+            image_processor, image_model = _load_image_classifier()
+            app.state.image_processor = image_processor
+            app.state.image_model = image_model
+            app.state.image_model_error = None
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Image authenticity model could not be loaded: {exc}",
+            ) from exc
+
+    try:
+        with torch.no_grad():
+            inputs = image_processor(images=image, return_tensors="pt")
+            inputs = {key: tensor.to("cpu") for key, tensor in inputs.items()}
+            logits = image_model(**inputs).logits
+            probs = (logits / 2.0).softmax(-1)[0]
+            full_real_prob = float(probs[0].item())
+            full_fake_prob = float(probs[1].item())
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Image model inference failed: {exc}") from exc
+
+    if detected_full_tag and full_fake_prob < 0.94:
+        full_fake_prob = 0.94
+        full_real_prob = round(1.0 - full_fake_prob, 6)
+
+    region_scores: dict[str, float] | None = None
+    best_region: str | None = None
+    max_patch_prob: float | None = None
+    median_patch_prob: float | None = None
+    patch_contrast: float = 0.0
+
+    if full_fake_prob < 0.72 and image.width >= MIN_PATCH_SCAN_DIM and image.height >= MIN_PATCH_SCAN_DIM:
+        try:
+            named_crops = _build_region_crops(image)
+            crop_names = [name for name, _ in named_crops]
+            crop_images = [crop_img for _, crop_img in named_crops]
+            with torch.no_grad():
+                crop_inputs = image_processor(images=crop_images, return_tensors="pt")
+                crop_inputs = {key: tensor.to("cpu") for key, tensor in crop_inputs.items()}
+                crop_logits = image_model(**crop_inputs).logits
+                crop_fake_probs = (crop_logits / 2.0).softmax(-1)[:, 1].tolist()
+
+            region_probs = {
+                name: float(prob) for name, prob in zip(crop_names, crop_fake_probs)
+            }
+            region_scores = {
+                name: round(prob * 100, 1) for name, prob in region_probs.items()
+            }
+            best_region = max(region_probs, key=region_probs.get)
+            max_patch_prob = region_probs[best_region]
+            median_patch_prob = float(np.median(list(region_probs.values())))
+            patch_contrast = max_patch_prob - median_patch_prob
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Multi-crop region inference failed: {exc}") from exc
+
+    try:
+        ela_score, ela_heatmap_base64 = _compute_ela_analysis(image)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"ELA forensics analysis failed: {exc}") from exc
+
+    reasons: list[str] = []
+    patch_hit = (
+        max_patch_prob is not None
+        and median_patch_prob is not None
+        and best_region is not None
+        and (max_patch_prob >= 0.85 or (max_patch_prob >= 0.72 and patch_contrast >= 0.25))
+    )
+
+    if full_fake_prob >= 0.72:
+        verdict: Literal["AI-GENERATED / DEEPFAKE", "PARTIALLY AI-EDITED", "SUSPICIOUS", "AUTHENTIC"] = (
+            "AI-GENERATED / DEEPFAKE"
+        )
+        risk_level: Literal["HIGH", "MEDIUM", "LOW"] = "HIGH"
+        effective_fake_prob = full_fake_prob
+        effective_real_prob = max(0.0, 1.0 - effective_fake_prob)
+        confidence = round(effective_fake_prob * 100, 1)
+        reasons.append(
+            f"OpenFake SwinV2 vision forensics detected strong AI/deepfake generation patterns ({round(effective_fake_prob * 100, 1)}% synthetic probability)."
+        )
+    elif patch_hit or partial_raw_tag is not None:
+        verdict = "PARTIALLY AI-EDITED"
+        if patch_hit and max_patch_prob is not None and median_patch_prob is not None and best_region is not None:
+            risk_level = "HIGH" if max_patch_prob >= 0.85 else "MEDIUM"
+            effective_fake_prob = max(full_fake_prob, max_patch_prob)
+            reasons.append(
+                f"Localized AI manipulation detected in the {best_region} region ({round(max_patch_prob * 100, 1)}% AI score vs {round(median_patch_prob * 100, 1)}% median across the photo)"
+            )
+        else:
+            risk_level = "MEDIUM"
+            effective_fake_prob = max(full_fake_prob, max_patch_prob or 0.0, 0.65)
+            reasons.append(
+                f"Partial AI editing metadata detected ({partial_raw_tag}) indicating localized generative modification."
+            )
+        effective_real_prob = max(0.0, 1.0 - effective_fake_prob)
+        confidence = round(effective_fake_prob * 100, 1)
+    elif full_fake_prob >= 0.50:
+        verdict = "SUSPICIOUS"
+        risk_level = "MEDIUM"
+        effective_fake_prob = full_fake_prob
+        effective_real_prob = max(0.0, 1.0 - effective_fake_prob)
+        confidence = round(effective_fake_prob * 100, 1)
+        reasons.append(
+            f"OpenFake SwinV2 vision forensics flagged borderline synthetic patterns ({round(effective_fake_prob * 100, 1)}% synthetic probability)."
+        )
+    else:
+        verdict = "AUTHENTIC"
+        risk_level = "LOW"
+        effective_fake_prob = full_fake_prob
+        effective_real_prob = full_real_prob
+        confidence = round(effective_real_prob * 100, 1)
+        reasons.append(
+            f"OpenFake SwinV2 vision forensics indicates an authentic real image ({round(effective_real_prob * 100, 1)}% real probability)."
+        )
+
+    class_scores = {
+        "AI / Deepfake": round(effective_fake_prob * 100, 1),
+        "Real": round(effective_real_prob * 100, 1),
+    }
+
+    if partial_raw_tag:
+        partial_note = f"Partial AI-edit provenance tag detected in raw metadata: {partial_raw_tag}"
+        if partial_note not in reasons:
+            reasons.append(partial_note)
+    if detected_full_tag:
+        reasons.append(f"AI generator provenance signature detected in metadata: {detected_full_tag}")
+    if has_hardware_camera and exif_summary.camera:
+        capture_note = f" captured on {datetime_original}" if datetime_original else ""
+        reasons.append(f"Valid camera hardware EXIF found ({exif_summary.camera}{capture_note}).")
+    if editor_match:
+        reasons.append(f"Editing software trace found in metadata ({editor_match}).")
+    if not exif_summary.has_exif:
+        reasons.append("Metadata stripped (common in screenshots and social media downloads)")
+
+    reasons.append(f"Error Level Analysis heatmap generated (compression disparity score: {ela_score}/100).")
+
+    return DetectImageResponse(
+        verdict=verdict,
+        risk_level=risk_level,
+        confidence=confidence,
+        class_scores=class_scores,
+        region_scores=region_scores,
+        exif_summary=exif_summary,
+        ela_score=ela_score,
+        ela_heatmap_base64=ela_heatmap_base64,
         reasons=reasons,
     )

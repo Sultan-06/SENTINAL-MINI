@@ -3,3 +3,7 @@ uvicorn
 transformers
 torch
 pydantic
+pillow
+opencv-python-headless
+python-multipart
+numpy

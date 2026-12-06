@@ -5,21 +5,21 @@ import {
   LINK_EXAMPLES,
   buildMessageHeuristicResult,
   buildLinkHeuristicResult,
-  buildPhotoResult,
   generateSamplePhotoCanvas,
 } from './clearCheckLogic'
 
 const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/+$/, '')
 
 async function postDetectEndpoint(endpoint, body) {
+  const isFormData = typeof FormData !== 'undefined' && body instanceof FormData
   const controller = new AbortController()
-  const timeoutId = window.setTimeout(() => controller.abort(), 30000)
+  const timeoutId = window.setTimeout(() => controller.abort(), isFormData ? 60000 : 30000)
 
   try {
     const response = await fetch(`${API_URL}${endpoint}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      ...(isFormData ? {} : { headers: { 'Content-Type': 'application/json' } }),
+      body: isFormData ? body : JSON.stringify(body),
       signal: controller.signal,
     })
 
@@ -226,6 +226,91 @@ function mapUrlResponseToResult(rawUrl, data) {
   }
 }
 
+function mapImageResponseToResult(photo, data) {
+  const verdict = String(data?.verdict || 'AUTHENTIC').toUpperCase()
+  const riskLevel = String(data?.risk_level || 'LOW').toUpperCase()
+  const confidence = Number.isFinite(Number(data?.confidence)) ? Number(data.confidence) : 0
+  const rawScores = data?.class_scores || {}
+  const scoreEntries = Object.entries(rawScores).map(([label, val]) => ({
+    label,
+    score: Number.isFinite(Number(val)) ? Number(val) : 0,
+  }))
+  const aiDeepfakeScore = Number.isFinite(Number(rawScores['AI / Deepfake']))
+    ? Number(rawScores['AI / Deepfake'])
+    : Math.max(
+        Number.isFinite(Number(rawScores.AI)) ? Number(rawScores.AI) : 0,
+        Number.isFinite(Number(rawScores.Deepfake)) ? Number(rawScores.Deepfake) : 0,
+      )
+  const realScore = Number.isFinite(Number(rawScores.Real)) ? Number(rawScores.Real) : 0
+  const exif = data?.exif_summary || {}
+  const elaScore = Number.isFinite(Number(data?.ela_score)) ? Number(data.ela_score) : 0
+  const elaHeatmapUrl = data?.ela_heatmap_base64
+    ? (String(data.ela_heatmap_base64).startsWith('data:')
+      ? String(data.ela_heatmap_base64)
+      : `data:image/png;base64,${data.ela_heatmap_base64}`)
+    : null
+  const reasons = Array.isArray(data?.reasons) && data.reasons.length > 0
+    ? data.reasons
+    : ['Image forensics analysis completed.']
+
+  let status = 'safe'
+  let title = 'Looks Authentic & Real'
+  let subtitle = 'OpenFake SwinV2 vision forensics indicates a genuine photograph.'
+  let advice = 'This image appears authentic. Still verify the source context before relying on it for urgent financial or news claims.'
+
+  if (riskLevel === 'HIGH' || verdict.includes('AI-GENERATED') || verdict.includes('DEEPFAKE')) {
+    status = riskLevel === 'HIGH' ? 'danger' : 'caution'
+    title = verdict === 'DEEPFAKE' ? 'Likely a Deepfake' : 'Likely AI-Generated / Deepfake'
+    subtitle = 'Our OpenFake SwinV2 model and/or generator metadata detected synthetic AI or deepfake patterns.'
+    advice = 'Treat this image as synthetic media and avoid relying on it as real photographic proof or identity verification.'
+  } else if (riskLevel === 'MEDIUM' || verdict === 'SUSPICIOUS') {
+    status = 'caution'
+    title = 'Be Careful — Suspicious Signals'
+    subtitle = 'Our OpenFake SwinV2 model flagged borderline synthetic patterns worth double-checking.'
+    advice = 'Verify where this image came from before trusting it for anything important.'
+  }
+
+  const visionState = status === 'danger' ? 'danger' : status === 'caution' ? 'caution' : 'safe'
+  const visionNote = verdict === 'AUTHENTIC'
+    ? `Real ${realScore.toFixed(1)}%`
+    : `AI / Deepfake ${aiDeepfakeScore.toFixed(1)}%`
+
+  const exifState = exif.ai_signature_found ? 'danger' : exif.camera ? 'safe' : 'caution'
+  const exifNote = exif.ai_signature_found
+    ? `AI Tag: ${exif.ai_signature_found}`
+    : exif.camera
+      ? exif.camera
+      : exif.software
+        ? `Editor: ${exif.software}`
+        : 'Metadata stripped'
+
+  const elaState = elaScore >= 55 ? 'caution' : 'safe'
+  const elaNote = `Score ${elaScore.toFixed(1)} / 100`
+
+  return {
+    type: 'photo',
+    status,
+    title,
+    subtitle,
+    confidence,
+    verdict,
+    riskLevel,
+    classScoreEntries: scoreEntries,
+    exifSummary: exif,
+    elaScore,
+    elaHeatmapUrl,
+    imageUrl: photo.dataUrl,
+    fileName: photo.fileName,
+    pills: [
+      { label: 'OpenFake SwinV2 Vision', state: visionState, note: visionNote },
+      { label: 'EXIF & Metadata', state: exifState, note: exifNote },
+      { label: 'ELA Compression Map', state: elaState, note: elaNote },
+    ],
+    reasons,
+    advice,
+  }
+}
+
 const tabConfig = {
   message: { label: 'Check a Message', icon: 'message' },
   link: { label: 'Check a Link', icon: 'link' },
@@ -258,6 +343,8 @@ function App() {
   const [linkUrl, setLinkUrl] = useState('')
   const [linkError, setLinkError] = useState('')
   const [selectedPhoto, setSelectedPhoto] = useState({ dataUrl: null, fileName: '', sampleType: null, rawFile: null })
+  const [photoError, setPhotoError] = useState('')
+  const [photoPreviewMode, setPhotoPreviewMode] = useState('split')
   const [view, setView] = useState('input')
   const [loadingTitle, setLoadingTitle] = useState('')
   const [result, setResult] = useState(null)
@@ -285,12 +372,14 @@ function App() {
     setActiveTab(tab)
     setMessageError('')
     setLinkError('')
+    setPhotoError('')
     setView('input')
   }
 
   const resetToInput = () => {
     setMessageError('')
     setLinkError('')
+    setPhotoError('')
     setView('input')
   }
   const resetToHome = (event) => {
@@ -345,25 +434,53 @@ function App() {
 
   const runPhotoCheck = async (photo = selectedPhoto) => {
     if (!photo.dataUrl) return showToast('Please choose a photo or try one of the sample photos first.')
-    setLoadingTitle('Looking closely at lighting and fine details...')
+    setPhotoError('')
+    setPhotoPreviewMode('split')
+    setLoadingTitle('Running OpenFake SwinV2, EXIF metadata, and ELA forensics...')
     setView('loading')
-    await new Promise((resolve) => window.setTimeout(resolve, 1150))
-    const newResult = buildPhotoResult(photo)
-    saveRecent('photo', photo.fileName, newResult)
-    setResult(newResult)
-    setView('result')
+
+    try {
+      let uploadFile = photo.rawFile
+      if (!uploadFile) {
+        const blobRes = await fetch(photo.dataUrl)
+        const blob = await blobRes.blob()
+        const safeName = photo.fileName || 'sample.png'
+        uploadFile = new File([blob], safeName, { type: blob.type || 'image/png' })
+      }
+      const formData = new FormData()
+      formData.append('file', uploadFile)
+
+      const data = await postDetectEndpoint('/api/detect-image', formData)
+      const newResult = mapImageResponseToResult(photo, data)
+      saveRecent('photo', photo.fileName, newResult)
+      setResult(newResult)
+      setView('result')
+    } catch (error) {
+      const friendlyMessage = error?.message || 'Unable to analyze this image right now. Please try again.'
+      setPhotoError(friendlyMessage)
+      setView('input')
+      showToast(friendlyMessage)
+    }
   }
 
   const trySamplePhoto = (type) => {
     const dataUrl = generateSamplePhotoCanvas(type)
-    const fileName = type === 'ai' ? 'Sample — AI Portrait.png' : 'Sample — Mountain Sunrise.jpg'
+    const fileName = type === 'ai' ? 'sample-ai-portrait.png' : 'sample-mountain-sunrise.png'
     const photo = { dataUrl, fileName, sampleType: type, rawFile: null }
+    setPhotoError('')
     setSelectedPhoto(photo)
     runPhotoCheck(photo)
   }
 
   const loadPhotoFile = (file) => {
-    if (!file?.type.startsWith('image/')) return showToast('Please pick a photo file (PNG, JPG, or WEBP).')
+    if (!file) return
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      return showToast('Please pick a JPG, PNG, or WEBP image file.')
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      return showToast('Please choose an image smaller than 10 MB.')
+    }
+    setPhotoError('')
     const reader = new FileReader()
     reader.onload = (event) => setSelectedPhoto({ dataUrl: event.target.result, fileName: file.name, sampleType: null, rawFile: file })
     reader.readAsDataURL(file)
@@ -371,6 +488,7 @@ function App() {
 
   const restoreRecent = (item) => {
     setActiveTab(item.type)
+    setPhotoPreviewMode('split')
     setResult(item.result)
     setView('result')
     checkerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -463,22 +581,128 @@ function App() {
     </div>
   )
 
-  const renderPhotoSpecific = () => (
-    <div className="rounded-2xl bg-white border border-hairline p-5 grid grid-cols-1 sm:grid-cols-12 gap-5 items-center">
-      <div className="sm:col-span-5 flex flex-col items-center">
-        <img src={result.imageUrl} alt="Checked photo preview" className="w-full max-h-52 object-cover rounded-xl border border-hairline shadow-subtle bg-[#FAF9F7]" />
-        <span className="text-xs text-muted mt-2 truncate max-w-full">{result.fileName}</span>
-      </div>
-      <div className="sm:col-span-7 space-y-2.5">
-        {result.pills.map((pill) => (
-          <div key={pill.label} className="rounded-xl border border-hairline bg-[#FAF9F7] p-3.5 flex items-center justify-between gap-3">
-            <span className="text-sm font-semibold text-ink">{pill.label}</span>
-            <span className={`px-2.5 py-1 rounded-full text-xs font-semibold border shrink-0 ${pill.state === 'safe' ? 'bg-safe-bg text-safe-text border-safe-border' : pill.state === 'caution' ? 'bg-caution-bg text-caution-text border-caution-border' : 'bg-danger-bg text-danger-text border-danger-border'}`}>{pill.note}</span>
+  const renderPhotoSpecific = () => {
+    const hasHeatmap = Boolean(result.elaHeatmapUrl)
+    const activeMode = hasHeatmap ? photoPreviewMode : 'original'
+    const exif = result.exifSummary || {}
+    return (
+      <div className="rounded-2xl bg-white border border-hairline p-5 space-y-5">
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-sm font-bold text-ink">Visual &amp; ELA Forensics Comparison</h3>
+              <p className="text-xs text-muted truncate max-w-md">{result.fileName}</p>
+            </div>
+            {hasHeatmap && (
+              <div className="inline-flex rounded-xl bg-[#F3F4F6] p-1 border border-hairline">
+                {[
+                  ['split', 'Side-by-Side'],
+                  ['original', 'Original'],
+                  ['heatmap', 'ELA Heatmap'],
+                ].map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setPhotoPreviewMode(mode)}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                      activeMode === mode ? 'bg-white text-ink shadow-subtle' : 'text-muted hover:text-ink'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-        ))}
+
+          {activeMode === 'split' && hasHeatmap ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="rounded-xl border border-hairline bg-[#FAF9F7] p-3 flex flex-col items-center">
+                <span className="text-xs font-semibold text-muted mb-2 self-start">Uploaded Image</span>
+                <img
+                  src={result.imageUrl}
+                  alt="Uploaded photo preview"
+                  className="w-full max-h-56 object-contain rounded-lg border border-hairline bg-white"
+                />
+              </div>
+              <div className="rounded-xl border border-hairline bg-[#FAF9F7] p-3 flex flex-col items-center">
+                <div className="w-full flex items-center justify-between mb-2">
+                  <span className="text-xs font-semibold text-muted">ELA Forensics Heatmap</span>
+                  <span className="text-[11px] font-semibold text-ink">Score: {result.elaScore.toFixed(1)}/100</span>
+                </div>
+                <img
+                  src={result.elaHeatmapUrl}
+                  alt="OpenCV ELA Forensics Heatmap"
+                  className="w-full max-h-56 object-contain rounded-lg border border-hairline bg-black/90"
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-xl border border-hairline bg-[#FAF9F7] p-3 flex flex-col items-center">
+              <img
+                src={activeMode === 'heatmap' && hasHeatmap ? result.elaHeatmapUrl : result.imageUrl}
+                alt={activeMode === 'heatmap' ? 'OpenCV ELA Forensics Heatmap' : 'Uploaded photo preview'}
+                className="w-full max-h-64 object-contain rounded-lg border border-hairline bg-white"
+              />
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-start">
+          <div className="sm:col-span-6 space-y-2.5">
+            {result.pills.map((pill) => (
+              <div key={pill.label} className="rounded-xl border border-hairline bg-[#FAF9F7] p-3.5 flex items-center justify-between gap-3">
+                <span className="text-sm font-semibold text-ink">{pill.label}</span>
+                <span className={`px-2.5 py-1 rounded-full text-xs font-semibold border shrink-0 ${pill.state === 'safe' ? 'bg-safe-bg text-safe-text border-safe-border' : pill.state === 'caution' ? 'bg-caution-bg text-caution-text border-caution-border' : 'bg-danger-bg text-danger-text border-danger-border'}`}>{pill.note}</span>
+              </div>
+            ))}
+          </div>
+
+          <div className="sm:col-span-6 space-y-3">
+            {result.classScoreEntries?.length > 0 && (
+              <div className="rounded-xl border border-hairline bg-[#FAF9F7] p-3.5 space-y-2">
+                <div className="text-xs font-semibold text-muted uppercase tracking-wide">Vision Probability Bars</div>
+                <div className="space-y-2">
+                  {result.classScoreEntries.map(({ label, score }) => {
+                    const lower = label.toLowerCase()
+                    const barColor = lower.includes('real')
+                      ? 'bg-safe-text'
+                      : lower.includes('deepfake') && !lower.includes('ai')
+                        ? 'bg-caution-text'
+                        : 'bg-danger-text'
+                    return (
+                      <div key={label} className="flex items-center gap-2.5 text-xs">
+                        <span className="w-24 font-medium text-ink shrink-0">{label}</span>
+                        <div className="flex-1 h-2 bg-gray-200/80 rounded-full overflow-hidden">
+                          <div className={`h-full rounded-full transition-all duration-700 ${barColor}`} style={{ width: `${Math.min(100, Math.max(0, score))}%` }} />
+                        </div>
+                        <span className="w-12 text-right font-semibold text-ink">{score.toFixed(1)}%</span>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="rounded-xl border border-hairline bg-[#FAF9F7] p-3.5 space-y-1.5 text-xs">
+              <div className="font-semibold text-muted uppercase tracking-wide">EXIF &amp; Metadata Summary</div>
+              {!exif.has_exif ? (
+                <p className="text-ink/85">Metadata stripped (common in screenshots and social media downloads).</p>
+              ) : (
+                <div className="space-y-1 text-ink/90">
+                  <div><span className="font-semibold">Camera model:</span> {exif.camera || 'Not recorded'}</div>
+                  <div><span className="font-semibold">Software tag:</span> {exif.software || 'Not recorded'}</div>
+                  {exif.ai_signature_found && (
+                    <div className="text-danger-text font-semibold">AI signature: {exif.ai_signature_found}</div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
       </div>
-    </div>
-  )
+    )
+  }
 
   return (
     <div className="min-h-screen flex flex-col font-sans text-ink selection:bg-blue-100 selection:text-blue-900 overflow-x-hidden">
@@ -589,6 +813,12 @@ function App() {
                     <button type="button" onClick={() => trySamplePhoto('ai')} className="px-3.5 py-1.5 rounded-full text-xs font-medium bg-[#FAF9F7] hover:bg-blue-50 text-ink hover:text-brand border border-hairline hover:border-blue-200 transition cursor-pointer">Try AI-Generated Sample</button>
                     <button type="button" onClick={() => trySamplePhoto('real')} className="px-3.5 py-1.5 rounded-full text-xs font-medium bg-[#FAF9F7] hover:bg-blue-50 text-ink hover:text-brand border border-hairline hover:border-blue-200 transition cursor-pointer">Try Real Photo Sample</button>
                   </div>
+                  {photoError && (
+                    <div role="alert" className="rounded-2xl bg-danger-bg border border-danger-border text-danger-text px-4 py-3 text-sm flex items-start gap-2.5">
+                      <Icon name="danger" className="w-4 h-4 mt-0.5 shrink-0" />
+                      <span>{photoError}</span>
+                    </div>
+                  )}
                   <div className="pt-1 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <p className="text-xs text-muted">We check lighting, fine textures, and digital editing clues.</p>
                     <button type="button" onClick={() => runPhotoCheck()} className="w-full sm:w-auto px-7 py-3 rounded-2xl bg-brand hover:bg-brand-hover active:scale-[0.99] text-white font-semibold text-sm sm:text-base shadow-sm transition cursor-pointer">Check Photo</button>
