@@ -841,6 +841,16 @@ function App() {
 
           {view === 'result' && result && palette && (
             <div className="space-y-6 animate-gentle-in">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={resetToInput}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold text-ink bg-[#FAF9F7] hover:bg-gray-100 border border-hairline shadow-subtle transition cursor-pointer"
+                >
+                  <Icon name="back" className="w-4 h-4 text-muted" />
+                  <span>{({ message: 'Check another message', link: 'Check another link', photo: 'Check another photo' })[result.type] || 'Check something else'}</span>
+                </button>
+              </div>
               <div className={`rounded-2xl p-5 sm:p-6 border flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${palette.banner}`}>
                 <div className="flex items-start gap-4">
                   <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 ${palette.icon}`}><Icon name={palette.iconName} className="w-6 h-6" /></div>
