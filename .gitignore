@@ -1,0 +1,6 @@
+# Large local ML models & Python environments
+backend/smishing_model/
+backend/venv/
+backend/.venv/
+**/__pycache__/
+*.zip
